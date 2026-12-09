@@ -31,6 +31,7 @@ do
     /^COPY pg_get_confs/, /^\\\./d   # -do-
     /^COPY pg_get_file_confs/, /^\\\./d  #-do-
     /^COPY pg_get_class/, /^\\\./d  #-do-
+    /^COPY pg_get_am/, /^\\\./d  #-do-
     /^COPY pg_get_index/, /^\\\./d  #-do-
     /^COPY pg_get_rel/, /^\\\./d  #-do-
     /^COPY pg_tab_bloat/, /^\\\./d  #-do-
@@ -40,6 +41,7 @@ do
     /^COPY pg_get_extension/, /^\\\./d  #-do-
     /^COPY pg_get_hba_rules/, /^\\\./d  #-do-
     /^COPY pg_get_prep_xacts/, /^\\\./d  #-do-
+    /^COPY pg_get_shmem/, /^\\\./d  #-do-
     /^COPY pg_get_statements/, /^\\\./d  #-do-
     /^COPY pg_get_ns/, /^\\\./d  #-do-
     /^[[:space:]]*$/d

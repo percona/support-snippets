@@ -2,7 +2,7 @@
 ---- For Revision History : https://github.com/jobinau/pg_gather/releases
 \echo '--**** THIS IS A TSV FORMATED FILE. PLEASE DONT COPY-PASTE OR SAVE USING TEXT EDITORS. Because formatting can be lost and file becomes corrupt  ****--'
 \echo '\\r'
-\set ver 33
+\set ver 34
 \echo '\\set ver ':ver
 --Detect PG versions and type of gathering
 SELECT ( :SERVER_VERSION_NUM > 120000 ) AS pg12, ( :SERVER_VERSION_NUM > 130000 ) AS pg13, ( :SERVER_VERSION_NUM > 140000 ) AS pg14, ( :SERVER_VERSION_NUM >= 160000 ) AS pg16,
@@ -75,10 +75,13 @@ END;
 \echo '\\.'
 
 --Database level info
-\echo COPY pg_get_db (datid,datname,encod,colat,xact_commit,xact_rollback,blks_fetch,blks_hit,tup_returned,tup_fetched,tup_inserted,tup_updated,tup_deleted,temp_files,temp_bytes,deadlocks,blk_read_time,blk_write_time,db_size,age,mxidage,stats_reset) FROM stdin;
-COPY (SELECT d.oid, d.datname, 
-pg_encoding_to_char(d.encoding) AS encoding, 
-d.datcollate AS collate, 
+\echo COPY pg_get_db (datid,datname,encod,colat,locprovider,xact_commit,xact_rollback,blks_fetch,blks_hit,tup_returned,tup_fetched,tup_inserted,tup_updated,tup_deleted,temp_files,temp_bytes,deadlocks,blk_read_time,blk_write_time,db_size,age,mxidage,stats_reset) FROM stdin;
+COPY (SELECT d.oid, d.datname, pg_encoding_to_char(d.encoding) AS encoding, d.datcollate AS collate, 
+\if :pg16
+d.datlocprovider AS locprovider,
+\else
+NULL AS locprovider,
+\endif
 pg_stat_get_db_xact_commit(d.oid) AS xact_commit,
 pg_stat_get_db_xact_rollback(d.oid) AS xact_rollback,
 pg_stat_get_db_blocks_fetched(d.oid) AS blks_fetch,
@@ -112,6 +115,11 @@ COPY ( SELECT name,setting,unit,coalesce(sourcefile,source) FROM pg_settings) TO
 --Set statement_timeout before running any heavier statements 
 SET statement_timeout=180000;
 
+--pg_locks
+\echo COPY pg_get_locks (pid,relation) FROM stdin;
+COPY ( SELECT pid,relation FROM pg_locks) TO stdin;
+\echo '\\.'
+
 --pg_file_settings
 \echo COPY pg_get_file_confs (sourcefile,name,setting,applied,error) FROM stdin;
 COPY ( SELECT sourcefile,name,setting,applied,error FROM pg_file_settings) TO stdin;
@@ -131,34 +139,39 @@ COPY (SELECT oid,rolname,rolsuper,rolreplication,rolconnlimit,NULL FROM pg_roles
 \echo '\\.'
 
 --Major tables and indexes in current db
-\echo COPY pg_get_class (reloid,relname,relkind,relnamespace,relfilenode,reltablespace,relpersistence,reloptions,blocks_fetched,blocks_hit) FROM stdin;
-COPY (SELECT oid,relname,relkind,relnamespace,relfilenode,reltablespace,relpersistence,reloptions,pg_stat_get_blocks_fetched(oid),pg_stat_get_blocks_hit(oid) FROM pg_class WHERE relnamespace NOT IN (SELECT oid FROM pg_namespace WHERE nspname in ('pg_catalog','information_schema'))) TO stdin;
+\echo COPY pg_get_class (reloid,relname,relam,relkind,relnamespace,relfilenode,reltablespace,relpersistence,reloptions,blocks_fetched,blocks_hit) FROM stdin;
+COPY (SELECT oid,relname,relam,relkind,relnamespace,relfilenode,reltablespace,relpersistence,reloptions,pg_stat_get_blocks_fetched(oid),pg_stat_get_blocks_hit(oid) FROM pg_class WHERE relnamespace NOT IN (SELECT oid FROM pg_namespace WHERE nspname in ('pg_catalog','information_schema'))) TO stdin;
+\echo '\\.'
+
+--Access Method info
+\echo COPY pg_get_am (amoid,amname) FROM stdin;
+COPY (SELECT oid,amname FROM pg_am WHERE oid > 16384) TO stdin;
 \echo '\\.'
 
 --Index info
 \if :pg16
-\echo COPY pg_get_index(indexrelid,indrelid,indisunique,indisprimary,indisvalid,numscans,size,lastuse) FROM stdin;
-COPY (SELECT indexrelid,indrelid,indisunique,indisprimary,indisvalid, pg_stat_get_numscans(indexrelid),pg_table_size(indexrelid),pg_stat_get_lastscan(indexrelid) from pg_index) TO stdin;
+\echo COPY pg_get_index(indexrelid,indrelid,indnatts,indisunique,indisprimary,indisvalid,numscans,size,lastuse) FROM stdin;
+COPY (SELECT indexrelid,indrelid,indnatts,indisunique,indisprimary,indisvalid, pg_stat_get_numscans(indexrelid),pg_table_size(indexrelid),pg_stat_get_lastscan(indexrelid) from pg_index) TO stdin;
 \else
-\echo COPY pg_get_index(indexrelid,indrelid,indisunique,indisprimary,indisvalid,numscans,size) FROM stdin;
-COPY (SELECT indexrelid,indrelid,indisunique,indisprimary,indisvalid, pg_stat_get_numscans(indexrelid),pg_table_size(indexrelid) from pg_index) TO stdin;
+\echo COPY pg_get_index(indexrelid,indrelid,indnatts,indisunique,indisprimary,indisvalid,numscans,size) FROM stdin;
+COPY (SELECT indexrelid,indrelid,indnatts,indisunique,indisprimary,indisvalid, pg_stat_get_numscans(indexrelid),pg_table_size(indexrelid) from pg_index) TO stdin;
 \endif
 \echo '\\.'
 
 --Table Info
 \if :pg16
-\echo COPY pg_get_rel (relid,relnamespace,blks,n_live_tup,n_dead_tup,n_tup_ins,n_tup_upd,n_tup_del,n_tup_hot_upd,rel_size,tot_tab_size,tab_ind_size,rel_age,last_vac,last_anlyze,vac_nos,lastuse,dpart) FROM stdin;
+\echo COPY pg_get_rel (relid,relnamespace,blks,n_live_tup,n_dead_tup,n_tup_ins,n_tup_upd,n_tup_del,n_tup_hot_upd,n_tup_newpage_upd,rel_size,tot_tab_size,tab_ind_size,rel_age,last_vac,last_anlyze,vac_nos,lastuse,dpart) FROM stdin;
 COPY (select oid,relnamespace, relpages::bigint blks,pg_stat_get_live_tuples(oid) AS n_live_tup,pg_stat_get_dead_tuples(oid) AS n_dead_tup,
    pg_stat_get_tuples_inserted(oid) n_tup_ins, pg_stat_get_tuples_updated(oid) n_tup_upd, pg_stat_get_tuples_deleted(oid) n_tup_del, pg_stat_get_tuples_hot_updated(oid) n_tup_hot_upd,
-   pg_relation_size(oid) rel_size,  pg_table_size(oid) tot_tab_size, pg_total_relation_size(oid) tab_ind_size, age(relfrozenxid) rel_age,
+   pg_stat_get_tuples_newpage_updated(oid) n_tup_newpage_upd, pg_relation_size(oid) rel_size,  pg_table_size(oid) tot_tab_size, pg_total_relation_size(oid) tab_ind_size, age(relfrozenxid) rel_age,
    GREATEST(pg_stat_get_last_autovacuum_time(oid),pg_stat_get_last_vacuum_time(oid)), GREATEST(pg_stat_get_last_autoanalyze_time(oid),pg_stat_get_last_analyze_time(oid)),
  pg_stat_get_vacuum_count(oid)+pg_stat_get_autovacuum_count(oid),pg_stat_get_lastscan(oid), substring(relpartbound from 45 for 1)
  FROM pg_class WHERE relkind in ('r','t','p','m','')) TO stdin;
 \else
-\echo COPY pg_get_rel (relid,relnamespace,blks,n_live_tup,n_dead_tup,n_tup_ins,n_tup_upd,n_tup_del,n_tup_hot_upd,rel_size,tot_tab_size,tab_ind_size,rel_age,last_vac,last_anlyze,vac_nos,dpart) FROM stdin;
+\echo COPY pg_get_rel (relid,relnamespace,blks,n_live_tup,n_dead_tup,n_tup_ins,n_tup_upd,n_tup_del,n_tup_hot_upd,n_tup_newpage_upd,rel_size,tot_tab_size,tab_ind_size,rel_age,last_vac,last_anlyze,vac_nos,dpart) FROM stdin;
 COPY (select oid,relnamespace, relpages::bigint blks,pg_stat_get_live_tuples(oid) AS n_live_tup,pg_stat_get_dead_tuples(oid) AS n_dead_tup,
    pg_stat_get_tuples_inserted(oid) n_tup_ins, pg_stat_get_tuples_updated(oid) n_tup_upd, pg_stat_get_tuples_deleted(oid) n_tup_del, pg_stat_get_tuples_hot_updated(oid) n_tup_hot_upd,
-   pg_relation_size(oid) rel_size,  pg_table_size(oid) tot_tab_size, pg_total_relation_size(oid) tab_ind_size, age(relfrozenxid) rel_age,
+   NULL n_tup_newpage_upd, pg_relation_size(oid) rel_size,  pg_table_size(oid) tot_tab_size, pg_total_relation_size(oid) tab_ind_size, age(relfrozenxid) rel_age,
    GREATEST(pg_stat_get_last_autovacuum_time(oid),pg_stat_get_last_vacuum_time(oid)), GREATEST(pg_stat_get_last_autoanalyze_time(oid),pg_stat_get_last_analyze_time(oid)),
  pg_stat_get_vacuum_count(oid)+pg_stat_get_autovacuum_count(oid),substring(relpartbound from 45 for 1)
  FROM pg_class WHERE relkind in ('r','t','p','m','')) TO stdin;
@@ -171,26 +184,39 @@ COPY (SELECT oid,spcname,pg_tablespace_location(oid) FROM pg_tablespace WHERE oi
 \echo '\\.'
 
 --Bloat estimate on a 64bit machine with PG version above 9.0.
-\echo COPY pg_tab_bloat(table_oid,est_pages) FROM stdin;
-COPY ( SELECT
-table_oid, 
---cc.relname AS tablename, cc.relpages,
-CEIL((cc.reltuples*((datahdr+ma- (CASE WHEN datahdr%ma=0 THEN ma ELSE datahdr%ma END))+nullhdr2+4))/(bs-20::float)) AS est_pages
-FROM (
-SELECT
-    ma,bs,table_oid,
-    (datawidth+(hdr+ma-(case when hdr%ma=0 THEN ma ELSE hdr%ma END)))::numeric AS datahdr,
-    (maxfracsum*(nullhdr+ma-(case when nullhdr%ma=0 THEN ma ELSE nullhdr%ma END))) AS nullhdr2
-FROM (
-    SELECT s.starelid as table_oid ,23 AS hdr, 8 AS ma, 8192 AS bs, SUM((1-stanullfrac)*stawidth) AS datawidth, MAX(stanullfrac) AS maxfracsum,
-    23 +( SELECT 1+count(*)/8  FROM pg_statistic s2 WHERE stanullfrac<>0 AND s.starelid = s2.starelid ) AS nullhdr
-    FROM pg_statistic s 
-    GROUP BY 1,2
-) AS foo
-) AS rs
-JOIN pg_class cc ON cc.oid = rs.table_oid
-JOIN pg_namespace nn ON cc.relnamespace = nn.oid AND nn.nspname <> 'information_schema' 
-) TO stdout;
+--\echo COPY pg_tab_bloat(table_oid,est_pages) FROM stdin;
+--COPY ( SELECT
+--table_oid, 
+----cc.relname AS tablename, cc.relpages,
+--CEIL((cc.reltuples*((datahdr+ma- (CASE WHEN datahdr%ma=0 THEN ma ELSE datahdr%ma END))+nullhdr2+4))/(bs-20::float)) AS est_pages
+--FROM (
+--SELECT
+--    ma,bs,table_oid,
+--    (datawidth+(hdr+ma-(case when hdr%ma=0 THEN ma ELSE hdr%ma END)))::numeric AS datahdr,
+--    (maxfracsum*(nullhdr+ma-(case when nullhdr%ma=0 THEN ma ELSE nullhdr%ma END))) AS nullhdr2
+--FROM (
+--    SELECT s.starelid as table_oid ,23 AS hdr, 8 AS ma, 8192 AS bs, SUM((1-stanullfrac)*stawidth) AS datawidth, MAX(stanullfrac) AS maxfracsum,
+--    23 +( SELECT 1+count(*)/8  FROM pg_statistic s2 WHERE stanullfrac<>0 AND s.starelid = s2.starelid ) AS nullhdr
+--    FROM pg_statistic s 
+--    GROUP BY 1,2
+--) AS foo
+--) AS rs
+--JOIN pg_class cc ON cc.oid = rs.table_oid
+--JOIN pg_namespace nn ON cc.relnamespace = nn.oid AND nn.nspname <> 'information_schema' 
+--) TO stdout;
+--\echo '\\.'
+
+--Stats for Bloat estimation
+\set ERROR true
+\echo COPY pg_get_relstats (relid, attcount, any_null, tpl_data_size) FROM stdin;
+COPY (SELECT starelid, count(*), bool_or(stanullfrac > 0), sum((1 - stanullfrac)*stawidth)
+  FROM pg_statistic WHERE stainherit = false AND starelid >= 16384 GROUP BY 1) TO stdout;
+\if :ERROR
+COPY (SELECT (quote_ident(schemaname) || '.' || quote_ident(tablename))::regclass::oid,
+       count(*), bool_or(coalesce(null_frac, 0) > 0), sum((1 - coalesce(null_frac, 0)) * coalesce(avg_width, 0))
+  FROM pg_stats WHERE inherited = false  AND schemaname NOT IN ('pg_catalog', 'information_schema')
+GROUP BY schemaname, tablename) TO stdout;
+\endif
 \echo '\\.'
 
 --TOAST info
@@ -246,6 +272,12 @@ COPY (select line_number,type,database,user_name,address,netmask,auth_method,err
 \echo COPY pg_get_prep_xacts(txn,gid,prepared) FROM stdin;
 COPY (select transaction,gid,prepared FROM pg_prepared_xact()) TO stdout;
 \echo '\\.'
+
+\if :pg14
+\echo COPY pg_get_shmem(name,allocated_size) FROM stdin;
+COPY (SELECT coalesce(name,'Free Memory'), allocated_size FROM pg_shmem_allocations WHERE SIZE > 2097152) TO stdout;
+\echo '\\.'
+\endif
 
 --End fullgather, started before pg_get_roles (line: 102)
 \endif

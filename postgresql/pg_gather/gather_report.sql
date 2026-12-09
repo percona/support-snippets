@@ -20,6 +20,10 @@
 \echo #cur { font: 5em arial; position: absolute; color:brown; animation: vanish 2s ease forwards; z-index: 3 }  /*sort indicator*/
 \echo #dtls,#finditem,#paramtune,#menu { font-weight:initial;line-height:1.5em;position:absolute;background-color:#FAFFEA;border: 2px solid blue; border-radius: 5px; padding: 1em;box-shadow: 0px 20px 30px -10px grey; z-index: 2}
 \echo #dtls { left:100%; top: 4%; width: max-content; max-width: 60vw; color: black; z-index: 4}
+\echo #IndInfo tr.partidx td:first-child { font-style: italic }
+\echo #IndInfo td[data-part]::after { content: attr(data-tog) "[" attr(data-part) "]"; display: block; font-size: 0.85em; color: #555; font-weight: normal }  /* Marker is CSS generated : stays out of innerText, so sorting, copy and pop-ups are not affected. Own line : does not widen the column */
+\echo #IndInfo tr.idxparent td:first-child { cursor: pointer }  /* Partitioned index with partition indexes grouped under it : click to expand/collapse */
+\echo #IndInfo tr.idxchild td:not(.warn):not(.lime) { background-color: #f4f4f4 }  /* Partition index rows; keep the warn/lime highlights visible */
 \echo @keyframes vanish { from { opacity: 1;} to {opacity: 0;} }
 \echo summary {  padding: 1rem; font: bold 1.2em arial;  cursor: pointer } 
 \echo footer { text-align: center; padding: 3px; background-color:#d2f2ff}
@@ -40,6 +44,41 @@ UNION
 SELECT stats_reset FROM pg_get_wal
 UNION
 SELECT stats_reset FROM pg_get_bgwriter) a \gset
+SELECT NOT EXISTS (SELECT 1 FROM public.pg_tab_bloat) AS should_insert \gset
+\if :should_insert
+WITH const AS (
+  SELECT (SELECT setting::numeric FROM public.pg_get_confs WHERE name = 'block_size') AS bs
+)
+INSERT INTO public.pg_tab_bloat (table_oid, est_pages)
+SELECT relid,
+       (ceil(reltuples / (size_per_block/tpl_size)) + toastpages)::bigint AS est_pages
+FROM (
+  SELECT
+    relid, reltuples, toastpages, bs,
+    bs - 24 AS size_per_block,
+    (4 + tpl_hdr_size + tpl_data_size + 16
+      - CASE WHEN tpl_hdr_size % 8 = 0 THEN 8 ELSE tpl_hdr_size % 8 END
+      - CASE WHEN ceil(tpl_data_size)::int % 8 = 0 THEN 8 ELSE ceil(tpl_data_size)::int % 8 END
+    ) AS tpl_size
+  FROM (
+    SELECT
+      b.relid,
+      r.n_live_tup AS reltuples,
+      coalesce(tr.blks, 0) AS toastpages,
+      const.bs,
+      23 + CASE WHEN b.any_null THEN (7 + b.attcount) / 8 ELSE 0 END AS tpl_hdr_size,
+      b.tpl_data_size
+    FROM pg_get_relstats b
+    JOIN public.pg_get_class c   ON c.reloid = b.relid
+    JOIN public.pg_get_rel r     ON r.relid = c.reloid AND r.n_live_tup > 0
+    LEFT JOIN public.pg_get_toast t ON t.relid = c.reloid
+    LEFT JOIN public.pg_get_rel tr  ON tr.relid = t.toastid
+    CROSS JOIN const
+    WHERE c.relkind IN ('r', 'm')
+      AND r.blks >= 0
+  ) s
+) s2;
+\endif
 
 \echo <h1>
 \echo   <svg width="10em" viewBox="0 0 140 80">
@@ -60,7 +99,7 @@ SELECT (SELECT count(*) > 1 FROM pg_srvr WHERE connstr ilike 'You%') AS conlines
 SELECT * FROM 
 (WITH conf AS (SELECT CASE WHEN :'tzone' = '' THEN (SELECT setting FROM pg_get_confs WHERE name='log_timezone') ELSE :'tzone' END AS setting),
  tz AS ( SELECT set_config('timezone',COALESCE(name,'UTC'),false) AS val FROM conf LEFT JOIN pg_timezone_names  ON pg_timezone_names.name = conf.setting),
- connstrs AS ( SELECT ROW_NUMBER() OVER () AS row_num, COUNT(*) OVER () AS total_rows, connstr  FROM pg_srvr)
+ connstrs AS ( SELECT ROW_NUMBER() OVER () AS row_num, COUNT(*) OVER () AS total_rows, REPLACE(connstr, '|', ': ') AS connstr  FROM pg_srvr)
 SELECT  UNNEST(ARRAY ['Collected At','Collected By','Server build', 'Last Startup','In recovery?','Client','Server','Last Reload','Latest xid','Oldest xid ref','Current LSN','Time Line','WAL file','System','PG Bin Dir.']) AS pg_gather,
         UNNEST(ARRAY [CONCAT(collect_ts::text,' (',TZ.val,')'),usr,ver, pg_start_ts::text ||' ('|| collect_ts-pg_start_ts || ')',recovery::text,client::text,server::text,reload_ts::text || ' ('|| collect_ts-reload_ts || ')',
         pg_snapshot_xmax(snapshot)::text,pg_snapshot_xmin(snapshot)::text,current_wal::text,timeline::text || ' (Hex:' ||  upper(to_hex(timeline)) || ')',  lpad(upper(to_hex(timeline)),8,'0')||substring(pg_walfile_name(current_wal) from 9 for 16),
@@ -81,7 +120,7 @@ SELECT 'Client build' as col1, connstr AS col2 FROM connstrs WHERE row_num = tot
 \pset tableattr 'id="dbs" class="thidden"'
 \C ''
 WITH cts AS (SELECT COALESCE(collect_ts,(SELECT max(state_change) FROM pg_get_activity)) AS c_ts FROM pg_gather)
-SELECT datname "DB Name",concat(tup_inserted/days,',',tup_updated/days,',',tup_deleted/days,',',to_char(COALESCE(pg_get_db.stats_reset,:'reset_ts'),'YYYY-MM-DD HH24-MI-SS'),',',datid,',',mxidage,',',encod,',',colat)
+SELECT datname "DB Name",concat(tup_inserted/days,',',tup_updated/days,',',tup_deleted/days,',',to_char(COALESCE(pg_get_db.stats_reset,:'reset_ts'),'YYYY-MM-DD HH24-MI-SS'),',',datid,',',mxidage,',',encod,',',colat,',',locprovider)
 ,xact_commit/days "Avg.Commits",xact_rollback/days "Avg.Rollbacks",(tup_inserted+tup_updated+tup_deleted)/days "Avg.DMLs", CASE WHEN blks_fetch > 0 THEN blks_hit*100/blks_fetch ELSE NULL END  "Cache hit ratio"
 ,temp_files/days "Avg.Temp Files",temp_bytes/days "Avg.Temp Bytes",db_size "DB size",age "Age"
 FROM pg_get_db
@@ -175,7 +214,8 @@ LEFT JOIN LATERAL (SELECT GREATEST((EXTRACT(epoch FROM(c_ts-COALESCE(pg_get_db.s
 \pset footer on
 \pset tableattr 'id="tabInfo" class="thidden"'
 SELECT c.relname || CASE WHEN inh.inhrelid IS NOT NULL THEN ' (part)' WHEN c.relkind != 'r' THEN ' ('||c.relkind||')' ELSE '' END "Name" ,
-concat(r.relid,',',r.n_tup_ins,',',r.n_tup_upd,',',r.n_tup_del,',',r.n_tup_hot_upd,',',isum.totind,',',isum.ind0scan,',',isum.pk,',',isum.uk,',',inhp.relname,',',inhp.relkind,',',c.relfilenode,',',c.reltablespace,',',c.reloptions),r.relnamespace "NS", CASE WHEN r.blks > 999 AND r.blks > tb.est_pages THEN (r.blks-tb.est_pages)*100/r.blks ELSE NULL END "Bloat%",
+concat(r.relid,',',r.n_tup_ins,',',r.n_tup_upd,',',r.n_tup_del,',',r.n_tup_hot_upd,',',isum.totind,',',isum.ind0scan,',',isum.pk,',',isum.uk,',',inhp.relname,',',inhp.relkind,',',c.relfilenode,',',c.relam,',',c.reltablespace,',',array_to_string(c.reloptions,';'),',',lks.pidlist,',',rs.attcount,',',ROUND(rs.tpl_data_size ::numeric,1)),
+r.relnamespace "NS", CASE WHEN (r.blks + coalesce(rt.blks, 0)) > tb.est_pages THEN (r.blks + coalesce(rt.blks, 0) - tb.est_pages)*100/(r.blks + coalesce(rt.blks, 0)) ELSE NULL END "Bloat%",
 r.n_live_tup "Live",r.n_dead_tup "Dead", CASE WHEN r.n_live_tup <> 0 THEN  ROUND((r.n_dead_tup::real/r.n_live_tup::real)::numeric,1) END "D/L",
 r.rel_size "Rel size",r.tot_tab_size "Tot.Tab size",r.tab_ind_size "Tab+Ind size",r.rel_age "Rel. Age",to_char(r.last_vac,'YYYY-MM-DD HH24:MI:SS') "Last vacuum",to_char(r.last_anlyze,'YYYY-MM-DD HH24:MI:SS') "Last analyze",r.vac_nos "Vaccs",
 ct.relname "Toast name",rt.tab_ind_size "Toast + Ind" ,rt.rel_age "Toast Age",GREATEST(r.rel_age,rt.rel_age) "Max age",
@@ -190,32 +230,94 @@ LEFT JOIN pg_get_inherits inh ON r.relid = inh.inhrelid
 LEFT JOIN pg_get_class inhp ON inh.inhparent = inhp.reloid
 LEFT JOIN (SELECT count(indexrelid) totind,count(indexrelid)FILTER( WHERE numscans=0 ) ind0scan, count(indexrelid) FILTER (WHERE indisprimary) pk,  
    count(indexrelid) FILTER (WHERE indisunique) uk, indrelid FROM pg_get_index GROUP BY indrelid ) AS isum ON isum.indrelid = r.relid
+LEFT JOIN (SELECT relation,string_agg(DISTINCT pid::text, '; ') AS pidlist FROM pg_get_locks WHERE relation IS NOT NULL
+  GROUP BY relation) AS lks ON lks.relation = r.relid
+LEFT JOIN pg_get_relstats rs ON rs.relid = r.relid
 ORDER BY r.tab_ind_size DESC LIMIT 10000;
 
 \pset tableattr 'id="tabPart" class="thidden"'
-WITH ptables AS ( SELECT p.relname , p.relkind, i.inhparent, i.inhrelid
-FROM pg_get_class p LEFT JOIN pg_get_inherits i ON i.inhparent = p.reloid
-WHERE p.relkind in ('p','r'))
-SELECT  p.relname "Partitioned Table", CONCAT(any_value(c.relname) FILTER (WHERE dpart = 't'),',',any_value(r.n_live_tup) FILTER (WHERE dpart='t')) "Default Partition Name, Count",
- 'Native-Declarative' "Partitioning Type",  count(r.relid) "Partitions", sum(r.tot_tab_size) "tot_tab_size" , sum(r.tab_ind_size) "tab_ind_size",
-  round(max(c.blocks_fetched)/sum(NULLIF(c.blocks_fetched,0))*100 ,1) "Fetch Prune %" 
-FROM ptables p LEFT JOIN pg_get_rel r ON p.inhrelid = r.relid 
- LEFT JOIN pg_get_class c ON p.inhrelid = c.reloid
-WHERE p.relkind = 'p' GROUP BY 1
-UNION ALL
-SELECT  p.relname ,',', 'Inheritance' , count(r.relid) "Partitions", sum(r.tot_tab_size) ,
-  sum(r.tab_ind_size), max(c.blocks_fetched)/sum(NULLIF(c.blocks_fetched,0))*100
-FROM ptables p JOIN pg_get_rel r ON p.inhrelid = r.relid
- JOIN pg_get_class c ON p.inhrelid = c.reloid
-WHERE p.relkind = 'r' GROUP BY 1;
+WITH ptables AS ( 
+    -- Added p.reloid to easily track parent tables across joins
+    SELECT p.relname, p.relkind, p.reloid, i.inhparent, i.inhrelid
+    FROM pg_get_class p 
+    LEFT JOIN pg_get_inherits i ON i.inhparent = p.reloid
+    WHERE p.relkind IN ('p', 'r')
+),
+family_locks AS (
+    -- Tracks distinct locks matching either the parent OID or child OIDs
+    SELECT 
+        p.reloid,
+        string_agg(DISTINCT l.pid::text, '; ') AS pidlist
+    FROM ptables p
+    JOIN pg_get_locks l ON (l.relation = p.reloid OR l.relation = p.inhrelid)
+    GROUP BY p.reloid
+)
+SELECT  
+    p.relname "Partitioned Table", 
+    CASE p.relkind 
+        WHEN 'p' THEN 
+            CONCAT(
+                any_value(p.reloid), ',',
+                any_value(c.relname) FILTER (WHERE dpart = 't'), ',',
+                any_value(r.n_live_tup) FILTER (WHERE dpart='t'), ',',
+                any_value(fl.pidlist)
+            )
+        ELSE 
+            CONCAT(any_value(p.reloid),',,,', any_value(fl.pidlist))
+    END "Default Partition Name, Count",
+    CASE p.relkind 
+        WHEN 'p' THEN 'Native-Declarative' 
+        ELSE 'Inheritance' 
+    END "Partitioning Type",  
+    COUNT(r.relid) "Partitions", 
+    SUM(r.tot_tab_size) "tot_tab_size", 
+    SUM(r.tab_ind_size) "tab_ind_size",
+    ROUND(MAX(c.blocks_fetched) / SUM(NULLIF(c.blocks_fetched, 0)) * 100, 1) "Fetch Prune %"
+FROM ptables p 
+LEFT JOIN pg_get_rel r ON p.inhrelid = r.relid
+LEFT JOIN pg_get_class c ON p.inhrelid = c.reloid
+LEFT JOIN family_locks fl ON fl.reloid = p.reloid
+WHERE p.relkind = 'p' OR (p.relkind = 'r' AND p.inhrelid IS NOT NULL) --Eliminates standalone unpartitioned tables
+GROUP BY p.relname, p.relkind;
 
-\pset tableattr 'id="IndInfo"'
-SELECT n.nsname "Schema",ct.relname AS "Table", ci.relname as "Index",indisunique as "UK?",indisprimary as "PK?",numscans as "Scans",size,ci.blocks_fetched "Fetch",ci.blocks_hit*100/nullif(ci.blocks_fetched,0) "C.Hit%", to_char(i.lastuse,'YYYY-MM-DD HH24:MI:SS') "Last Use"
-  FROM pg_get_index i 
-  JOIN pg_get_class ct on i.indrelid = ct.reloid and ct.relkind != 't'
-  JOIN pg_get_class ci ON i.indexrelid = ci.reloid
-  LEFT JOIN pg_get_ns n ON n.nsoid = ci.relnamespace
-ORDER BY size DESC LIMIT 10000;
+\pset tableattr 'id="IndInfo" class="thidden"'
+--Partitioned indexes (relkind 'I') hold no data, so their own size and scans are 0. desc_size gives each of them the totals
+--of all the leaf indexes below it (recursive, for multi-level partitioning). The row shows these totals, and is placed by its
+--total size, near its data, not at the bottom. Every partitioned index row is kept; the LIMIT applies only to the regular indexes.
+WITH RECURSIVE dsc AS (
+  SELECT h.inhparent AS top, h.inhrelid AS idx FROM pg_get_inherits h JOIN pg_get_class c ON c.reloid = h.inhparent AND c.relkind = 'I'
+  UNION ALL
+  SELECT d.top, h.inhrelid FROM dsc d JOIN pg_get_inherits h ON h.inhparent = d.idx
+), desc_size AS (SELECT d.top, sum(i.size) total, sum(i.numscans) scans, sum(c.blocks_fetched) fetched, sum(c.blocks_hit) hit, max(i.lastuse) lastuse,
+     count(*) leaves, count(*) FILTER (WHERE i.numscans = 0) unused
+   FROM dsc d JOIN pg_get_index i ON i.indexrelid = d.idx JOIN pg_get_class c ON c.reloid = d.idx AND c.relkind = 'i' GROUP BY d.top)
+SELECT "Index", "concat", "Schema", "Table", "Type", "Cols", "UK?", "PK?", "Scans", size, "Ind/Tab%", "Fetch", "C.Hit%", "Last Use" FROM (
+SELECT  ci.relname as "Index", concat(i.indexrelid,',',ci.reltablespace,',',indisvalid,',',array_to_string(ci.reloptions,';'),
+       ',',ci.relkind,',',pinh.inhparent,',',CASE WHEN ci.relkind = 'I' THEN COALESCE(kids.cnt,0) END,',',CASE WHEN ci.relkind = 'I' THEN COALESCE(parts.cnt,0) END,
+       ',',CASE WHEN ci.relkind = 'I' THEN COALESCE(ds.leaves,0) END,',',ds.unused) AS "concat",
+       n.nsname "Schema", ct.relname AS "Table", am.amname as "Type",
+       i.indnatts "Cols",
+       indisunique as "UK?", indisprimary as "PK?",
+       CASE WHEN ci.relkind = 'I' THEN COALESCE(ds.scans,0) ELSE numscans END as "Scans", --Partitioned index : totals of its partition indexes
+       CASE WHEN ci.relkind = 'I' THEN COALESCE(ds.total,0) ELSE size END as size,
+       ROUND(sum(i.size) OVER (PARTITION BY i.indrelid) * 100.0 / nullif(r.rel_size,0)) "Ind/Tab%",
+       CASE WHEN ci.relkind = 'I' THEN ds.fetched ELSE ci.blocks_fetched END "Fetch",
+       CASE WHEN ci.relkind = 'I' THEN floor(ds.hit*100/nullif(ds.fetched,0)) ELSE ci.blocks_hit*100/nullif(ci.blocks_fetched,0) END "C.Hit%",
+       to_char(CASE WHEN ci.relkind = 'I' THEN ds.lastuse ELSE i.lastuse END,'YYYY-MM-DD HH24:MI:SS') "Last Use",
+       ci.relkind = 'I' AS ispart, COALESCE(ds.total, i.size) AS sortsize,
+       row_number() OVER (PARTITION BY ci.relkind = 'I' ORDER BY i.size DESC) AS rn
+FROM pg_get_index i
+JOIN pg_get_class ct on i.indrelid = ct.reloid and ct.relkind != 't'
+JOIN pg_get_class ci ON i.indexrelid = ci.reloid
+LEFT JOIN pg_get_ns n ON n.nsoid = ci.relnamespace
+LEFT JOIN pg_get_am am ON am.amoid = ci.relam
+LEFT JOIN pg_get_rel r ON r.relid = i.indrelid
+LEFT JOIN pg_get_inherits pinh ON pinh.inhrelid = i.indexrelid  --Parent index, if this index is attached to a partitioned index
+LEFT JOIN (SELECT inhparent, count(*) cnt FROM pg_get_inherits GROUP BY inhparent) kids ON kids.inhparent = i.indexrelid AND ci.relkind = 'I' --Attached child indexes
+LEFT JOIN (SELECT inhparent, count(*) cnt FROM pg_get_inherits GROUP BY inhparent) parts ON parts.inhparent = i.indrelid AND ci.relkind = 'I' --Partitions of the table
+LEFT JOIN desc_size ds ON ds.top = i.indexrelid AND ci.relkind = 'I'
+) ind WHERE ispart OR rn <= 10000
+ORDER BY sortsize DESC, ispart DESC;  --On a tie, a partitioned index comes before its child
 
 \pset tableattr 'id="params"'
 WITH dset AS (
@@ -246,7 +348,7 @@ LEFT JOIN pg_get_ns ON extnamespace = nsoid;
 \pset tableattr 'id="tblhba"'
 WITH rule_data AS ( SELECT seq, typ, db, usr, addr, s.prefix AS cidr_mask, mask,
     CASE WHEN addr IN ('all','samehost','samenet') OR (mask IS NULL AND addr IS NOT NULL) THEN 'IPv4,IPv6' ELSE 'IPv' || family(addr::inet) 
-    END AS "IP",  method, err, CASE  WHEN addr IN ('all','samehost','samenet') THEN NULL ELSE set_masklen(addr::inet, s.prefix) END AS network_block
+    END AS "IP",  method, err, CASE  WHEN addr IN ('all','samehost','samenet') OR (mask IS NULL AND addr IS NOT NULL) THEN NULL ELSE set_masklen(addr::inet, s.prefix) END AS network_block
 FROM pg_get_hba_rules
 LEFT JOIN LATERAL (
     SELECT i AS prefix  FROM generate_series(0, 128) AS i 
@@ -261,10 +363,13 @@ SELECT
       AND ( ('replication' = ANY(v.db) AND 'replication' = ANY(s.db) AND v.db <@ s.db) OR (NOT ('replication' = ANY(v.db)) AND (s.db = '{all}' OR v.db <@ s.db)))
       AND (s.usr = '{all}' OR v.usr <@ s.usr) ) AS "Shadowed By",
   CASE v."IP" WHEN 'IPv4' THEN (2::numeric ^ (32 - masklen(network_block)))::numeric(38,0)
-  WHEN 'IPv6' THEN (2::numeric ^ (128 - masklen(network_block)))::numeric(38,0) ELSE NULL END
+  WHEN 'IPv6' THEN trunc(2::numeric ^ (128 - masklen(network_block))) ELSE NULL END
   AS "No. of IPs"
 FROM rule_data v
 ORDER BY v.seq;
+
+\pset tableattr 'id="tblshmem"'
+SELECT name,allocated_size FROM pg_get_shmem ORDER BY 2 DESC;
 
 \pset tableattr 'id="tblcs" class="lineblk thidden"'
 WITH db_role AS (SELECT 
@@ -449,7 +554,10 @@ GROUP BY 1;
 SELECT 'obj='||to_jsonb(r)::text FROM
 (SELECT 
   (select recovery from pg_gather) AS clsr,
-  (SELECT to_jsonb(ROW(count(*),COUNT(*) FILTER (WHERE last_vac IS NULL), COUNT(*) FILTER (WHERE b.table_oid IS NULL AND r.n_live_tup != 0 ),COUNT(*) FILTER (WHERE last_anlyze IS NULL))) 
+  (SELECT to_jsonb(ROW(count(*),COUNT(*) FILTER (WHERE last_vac IS NULL), COUNT(*) FILTER (WHERE b.table_oid IS NULL AND r.n_live_tup != 0 ),COUNT(*) FILTER (WHERE last_anlyze IS NULL),
+  COUNT(*) FILTER (WHERE r.n_tup_upd >= 1000 AND r.rel_size >= 8388608 AND r.n_live_tup > 0 AND r.n_tup_upd >= 0.2*r.n_live_tup --FILLFACTOR candidates
+    AND COALESCE(r.n_tup_newpage_upd, r.n_tup_upd - r.n_tup_hot_upd)::numeric/(r.n_tup_ins+r.n_tup_upd) > 0.1
+    AND COALESCE(substring(array_to_string(c.reloptions,',') from 'fillfactor=(\d+)')::int, 100) > 70)))
   FROM pg_get_rel r JOIN pg_get_class c ON r.relid = c.reloid AND c.relkind NOT IN ('t','p')
 LEFT JOIN pg_tab_bloat b ON c.reloid = b.table_oid) AS tabs,
   (SELECT to_jsonb(ROW(COUNT(*),COUNT(*) FILTER (WHERE CONN < interval '15 minutes' ) )) FROM 
@@ -465,10 +573,10 @@ LEFT JOIN pg_tab_bloat b ON c.reloid = b.table_oid) AS tabs,
   count(*) FILTER (WHERE state IS NULL), count(*) FILTER (WHERE leader_pid IS NOT NULL) ,
   count(*),   count(distinct backend_type)))
   FROM pg_get_activity) as sess,
-  (WITH curdb AS (SELECT 
-  CASE WHEN (SELECT COUNT(*) FROM pg_srvr) > 0 
-    THEN (SELECT trim(both '\"' from substring(connstr from '\"\w*\"')) "curdb" FROM pg_srvr WHERE connstr like '%to database%') ELSE (SELECT 'template1' "curdb")
-  END),
+  (WITH curdb AS ( SELECT COALESCE(
+   (SELECT trim(both '"' from substring(connstr from '"[^"]+"')) FROM pg_srvr  WHERE connstr LIKE '%to database%' LIMIT 1),
+   (SELECT trim(split_part(connstr, '|', 2)) FROM pg_srvr  WHERE connstr LIKE 'Database|%'  LIMIT 1),
+  'template1') curdb ),
   cts AS (SELECT COALESCE((SELECT COALESCE(collect_ts,(SELECT max(state_change) FROM pg_get_activity)) FROM pg_gather),current_timestamp) AS c_ts)
   SELECT to_jsonb(ROW(curdb,COALESCE(pg_get_db.stats_reset,:'reset_ts'),c_ts,days))
   FROM  curdb LEFT JOIN pg_get_db ON pg_get_db.datname=curdb.curdb
@@ -477,8 +585,10 @@ LEFT JOIN pg_tab_bloat b ON c.reloid = b.table_oid) AS tabs,
   (WITH maxmxid AS (SELECT max(mxidage) FROM pg_get_db),
   topdbmx AS (SELECT array_agg(datname),maxmxid.max FROM pg_get_db JOIN maxmxid ON pg_get_db.mxidage=maxmxid.max AND pg_get_db.mxidage > 1000 GROUP BY 2)
   SELECT to_jsonb(ROW(array_agg,max)) FROM topdbmx) AS mxiddbs,
+  (SELECT jsonb_build_object('libcs',count(locprovider) FILTER (WHERE locprovider = 'c')) from pg_get_db) AS glibc,
   (SELECT json_agg(pg_get_ns) FROM  pg_get_ns) AS ns,
   (SELECT json_agg(pg_get_tablespace) FROM pg_get_tablespace) AS tbsp,
+  (SELECT json_agg(pg_get_am) FROM pg_get_am) AS am,
   (SELECT to_jsonb((extract (EPOCH FROM (collect_ts - last_archived_time)), pg_wal_lsn_diff( current_wal,
   (coalesce(nullif(CASE WHEN length(last_archived_wal) < 24 THEN '' ELSE ltrim(substring(last_archived_wal, 9, 8), '0') END, ''), '0') || '/' || substring(last_archived_wal, 23, 2) || '000001'        ) :: pg_lsn )
   , last_archived_wal, last_archived_time::text || ' (' || CASE WHEN EXTRACT(EPOCH FROM(collect_ts - last_archived_time)) < 0 THEN 'Right Now'::text ELSE (collect_ts - last_archived_time)::text END  || ')'))
@@ -511,24 +621,37 @@ LEFT JOIN pg_tab_bloat b ON c.reloid = b.table_oid) AS tabs,
    g AS (SELECT max(itr_max) gmax_itr FROM w)
   SELECT to_jsonb(ROW(SUM(((itr_max - itr_min)::float/gmax_itr)*2000 - cnt),max(gmax_itr),count(pid))) FROM w,g
    WHERE ((itr_max - itr_min)::float/gmax_itr)*2000 - cnt > 0) netdlay,
-   (SELECT to_jsonb(ROW(count(*) FILTER (WHERE indisvalid=false)
-   ,count(*) FILTER (WHERE numscans=0 AND tst.toastid IS NULL) --Unused Indexes of user tables
+   (SELECT to_jsonb(ROW(count(*) FILTER (WHERE indisvalid=false AND ci.relkind IS DISTINCT FROM 'I') --Invalid indexes (partitioned indexes are counted separately below)
+   ,count(*) FILTER (WHERE numscans=0 AND tst.toastid IS NULL AND ci.relkind IS DISTINCT FROM 'I') --Unused Indexes of user tables. A partitioned index is never scanned itself, so it is not counted
    ,count(*) FILTER (WHERE numscans=0 AND tst.toastid > 16384) --Unused TOAST index of user tables
-   ,count(*) FILTER (WHERE tst.toastid IS NULL) --TOTAL User/Regular indexes
+   ,count(*) FILTER (WHERE tst.toastid IS NULL AND ci.relkind IS DISTINCT FROM 'I') --TOTAL User/Regular indexes
    ,count(*) FILTER (WHERE tst.toastid > 16384) --TOTAL Toast Indexes
-   ,sum(size) FILTER (WHERE numscans=0)))
+   ,sum(size) FILTER (WHERE numscans=0)
+   ,count(*) FILTER (WHERE indisvalid=false AND ci.relkind = 'I') --Invalid partitioned indexes : some partitions have no attached index
+   ,count(*) FILTER (WHERE numscans=0 AND tst.toastid IS NULL AND ci.relkind IS DISTINCT FROM 'I' AND pinh.inhrelid IS NOT NULL))) --Unused indexes attached to a partitioned index. Cannot be dropped individually
     FROM pg_get_index i
     JOIN pg_get_class ct ON i.indrelid = ct.reloid
+    LEFT JOIN pg_get_class ci ON ci.reloid = i.indexrelid
+    LEFT JOIN pg_get_inherits pinh ON pinh.inhrelid = i.indexrelid
     LEFT JOIN pg_get_toast tst ON ct.reloid = tst.toastid) induse,
     (WITH pkuk AS (SELECT indrelid,bool_or(indisprimary) pk,bool_or(indisunique) uk FROM pg_get_index GROUP BY indrelid)
     SELECT to_jsonb(ROW(COUNT(*) FILTER (WHERE pkuk.pk IS NULL OR NOT pkuk.pk), COUNT(*) FILTER (WHERE pkuk.uk IS NULL OR NOT pkuk.uk)))
     FROM pg_get_class c LEFT JOIN pkuk ON pkuk.indrelid = c.reloid WHERE c.relkind IN ('r')) nokey,
-   (SELECT to_jsonb(ROW(sum(tab_ind_size) FILTER (WHERE relid < 16384),sum(tab_ind_size),count(*))) FROM pg_get_rel) meta
+   (SELECT to_jsonb(ROW(sum(tab_ind_size) FILTER (WHERE relid < 16384),sum(tab_ind_size),count(*))) FROM pg_get_rel) meta,
+   (WITH param AS ( SELECT MAX(setting) FILTER (WHERE name = 'max_connections')::INT AS max_connections,
+      MAX(setting) FILTER (WHERE name = 'max_locks_per_transaction')::INT AS max_locks_per_transaction,
+      MAX(setting) FILTER (WHERE name = 'server_version_num')::INT AS server_version_num 
+    FROM pg_settings  WHERE name IN ('max_connections', 'max_locks_per_transaction')),
+    fastpath AS (SELECT CASE WHEN server_version_num >= 180000 THEN max_locks_per_transaction ELSE 16 END AS fastpath_locks FROM param),
+    pidlocks AS (SELECT pid, COUNT(*) AS lock_count, count(*) FILTER (WHERE relation IS NOT NULL) AS obj_locks FROM pg_get_locks GROUP BY pid)
+    SELECT jsonb_build_object('max_possible_locks', MAX(param.max_connections*param.max_locks_per_transaction) , 'total_locks', sum(lock_count), 
+        'object_locks', sum(obj_locks), 'pids_holding_locks', count(*), 'max_locks_by_a_pid', max(lock_count), 'fastpath_locks_per_pid', MAX(fastpath.fastpath_locks))
+    FROM pidlocks, param,fastpath) locks
 ) r;
 
 \echo ver="33";
 \echo docurl="https://jobinau.github.io/pg_gather/";
-\echo meta={"pgvers":["14.22","15.17","16.13","17.9","18.3"],"commonExtn":["plpgsql","pg_stat_statements","pg_repack"],"riskyExtn":["citus","tds_fdw","pglogical"]};
+\echo meta={"pgvers":["15.20","16.16","17.12","18.7","19.0"],"commonExtn":["plpgsql","pg_stat_statements","pg_repack"],"riskyExtn":["citus","tds_fdw","pglogical"]};
 \echo let eventMaps;
 \echo let colorMaps = new Map([["Activity","#00EE00"],["BufferPin","#8B0000"],["Client","#999999"],["CPU","#00CC00"],["Extension","#6B4226"],["IO","#0000CC"],["IPC","#FF9900"],["LWLock","#8B0000"],["Lock","#FF0000"],["Timeout","#FF00FF"]]);
 \echo mgrver="";
@@ -576,7 +699,7 @@ LEFT JOIN pg_tab_bloat b ON c.reloid = b.table_oid) AS tabs,
 \echo }
 \echo function afterRenderingComplete(callback) { requestAnimationFrame(() => {  requestAnimationFrame(callback);  }); }
 \echo async function doAllChecks(){
-\echo   await fetchJsonWithTimeout(docurl + "meta.json",500).then(data => { meta = data; })
+\echo   await fetchJsonWithTimeout(docurl + "meta.json",2000).then(data => { meta = data; })
 \echo   .catch(error => { console.error("Error fetching JSON:", error); });
 \echo   try {eventMaps = new Map(await fetchJsonWithTimeout(docurl + "waitevents.json", 5000));}
 \echo   catch (error) { console.error("Error fetching wait events JSON:", error); eventMaps = new Map(); }
@@ -598,7 +721,9 @@ LEFT JOIN pg_tab_bloat b ON c.reloid = b.table_oid) AS tabs,
 \echo   checktabPart();
 \echo   checkindex();
 \echo   checkextn();
-\echo   checkhba();
+\echo   try {checkhba();}
+\echo   catch (error) { console.error("Error checking HBA (checkhba()):", error); }
+\echo   checkshmem();
 \echo   checkstmnts();
 \echo   checkchkpntbgwrtr();
 \echo   checkfindings();
@@ -689,7 +814,8 @@ LEFT JOIN pg_tab_bloat b ON c.reloid = b.table_oid) AS tabs,
 \echo     strfind += "</li>";
 \echo  }
 \echo  if (obj.induse.f1 > 0 ) strfind += "<li><b>"+ obj.induse.f1 +" Invalid Index(es)</b> found. Recreate or drop them. Refer <a href='"+ docurl +"InvalidIndexes.html'>Details</a></li>";
-\echo  if (obj.induse.f2 > 0 ) strfind += "<li><b>"+ obj.induse.f2 +" regular user indexes and " + obj.induse.f3 + " Toast Indexes are unused,</b> out of " + obj.induse.f4 + " user indexes and " + obj.induse.f5 + " Toast Indexes . Currently the unused indexes needs <b>additional "+ bytesToSize(obj.induse.f6) +" to cache</b>. <a href='"+ docurl +"unusedIndexes.html'>Details</a></li>";
+\echo  if (obj.induse.f7 > 0 ) strfind += "<li><b>"+ obj.induse.f7 +" Invalid partitioned index(es)</b> found. Some partitions have no attached index. Attach the missing partition indexes, do not drop them. Refer <a href='"+ docurl +"InvalidIndexes.html'>Details</a></li>";
+\echo  if (obj.induse.f2 > 0 ) strfind += "<li><b>"+ obj.induse.f2 +" regular user indexes and " + obj.induse.f3 + " Toast Indexes are unused,</b> " + (obj.induse.f8 > 0 ? "(" + obj.induse.f8 + " of them belong to partitioned indexes and cannot be dropped individually) " : "") + "out of " + obj.induse.f4 + " user indexes and " + obj.induse.f5 + " Toast Indexes . Currently the unused indexes needs <b>additional "+ bytesToSize(obj.induse.f6) +" to cache</b>. <a href='"+ docurl +"unusedIndexes.html'>Details</a></li>";
 \echo  if (obj.mxiddbs !== null) strfind += "<li> Multi Transaction ID age : <b>" + obj.mxiddbs.f2 + "</b> for databases  <b>" + obj.mxiddbs.f1 + "</b> <a href='"+ docurl +"mxid.html'>Details</a></li>"
 \echo  if (obj.clas.f1 > 0) strfind += "<li><b>"+ obj.clas.f1 +" Natively partitioned tables</b> found. Tables section could contain partitions</li>";
 \echo  if (obj.clas.f2 > 0) strfind += "<li><b>"+ obj.clas.f2 +" Unlogged tables found.</b> These tables and associated indexes are ephemeral. <a href='"+ docurl +"unloggedtables.html'>Details</a></li>";
@@ -702,7 +828,7 @@ LEFT JOIN pg_tab_bloat b ON c.reloid = b.table_oid) AS tabs,
 \echo    strfind += "</ul></b></li>";
 \echo  }
 \echo  if (obj.crash !== null) strfind += "<li>Detected a <b>suspected crash / unclean shutdown around : " + obj.crash + ".</b> Please check the PostgreSQL logs</li>"
-\echo  if (obj.nokey.f1 > 0) strfind += "<li><b>"+ obj.nokey.f1 +" Tables without Primary Key</b> and <b>"+ obj.nokey.f2 +" Tables without niether Primary key nor Unique keys</b> found. Please refer <a href='"+ docurl +"pkuk.html'>Details</a></li>";
+\echo  if (obj.nokey.f1 > 0) strfind += "<li><b>"+ obj.nokey.f1 +" Tables without Primary Key</b> and <b>"+ obj.nokey.f2 +" Tables without neither Primary key nor Unique keys</b> found. Please refer <a href='"+ docurl +"pkuk.html'>Details</a></li>";
 \echo  if (obj.netdlay.f1 > 10) {
 \echo    if (obj.netdlay.f1 / obj.netdlay.f2 * 100 > 20 ){ strfind += "<li> There are <b>"+ obj.netdlay.f3 +" Sessions with considerable Net/Delays</b>"
 \echo    tmpstr = "Total <a href='"+ docurl +"NetDelay.html'>Net/Delay<a>"
@@ -760,7 +886,15 @@ LEFT JOIN pg_tab_bloat b ON c.reloid = b.table_oid) AS tabs,
 \echo  if ( sharedBuffers?.val > 2097152 && hugePages?.val !=  "on" ){
 \echo     strfind += "<li><b>IMPORTANT : Enabling and enforcing huge_pages is essential for stability and reliability</b>. Especially when the system has shared_buffers of <b>"+ bytesToSize(sharedBuffers.val*8192) +"</b>.</b><a href='"+ docurl +"params/huge_pages.html'>Details<a></li>"
 \echo  }
+\echo  if (obj.locks.total_locks > 200 && obj.locks.max_possible_locks > 200) {
+\echo   const highAlert = (obj.locks.total_locks * 10 > obj.locks.max_possible_locks) ? "<b>Which is high</b>" : ""; 
+\echo   strfind += "<li>There are a total of <b>"+ obj.locks.total_locks +" locks</b> currently held by sessions "+ highAlert +". The system can support up to <b>" + obj.locks.max_possible_locks + "</b> locks. However it is important to know the nuances of its <a href='"+ docurl +"locks.html'>Details<a></li>";
+\echo   }
+\echo  if (mgrver > 18 && obj.locks.max_locks_by_a_pid > 64) strfind += "<li>There is a session holding <b>"+ obj.locks.max_locks_by_a_pid +" locks</b>. This is more than the default average of 64 locks per session. check <a href='"+ docurl +"params/max_locks_per_transaction.html'>max_locks_per_transaction</a></li>";
+\echo  else if (mgrver <= 18 && obj.locks.max_locks_by_a_pid > 16) strfind += "<li>There is a session holding <b>"+ obj.locks.max_locks_by_a_pid +" locks</b>. This is more than the default average of 16 locks per session in PG version " + mgrver + ". Please consider upgrading to PG 18+ and check <a href='"+ docurl +"params/max_locks_per_transaction.html'>max_locks_per_transaction</a></li>";
 \echo  if (obj.tabs.bloatTabNum > 0) strfind += "<li>Found <b>"+ obj.tabs.bloatTabNum +" bloated tables</b> in this database. This could affect performance. <a href='"+ docurl +"bloat.html'>Details</a></li>";
+\echo  if (obj.tabs.f5 > 0) strfind += "<li>Found <b>"+ obj.tabs.f5 +" tables which could benefit from a lower FILLFACTOR</b> due to frequent updates which are not HOT. <a href='"+ docurl +"fillfactor.html'>Details</a></li>";
+\echo  if (obj.glibc.libcs > 0) strfind += "<li>Detected <a href=#dbs><b>"+ obj.glibc.libcs +"  databases with glibc as default collation provider</b></a>. This could have considerable overhead <a href='"+ docurl +"glibc.html'>Details</a></li>";
 \echo   document.getElementById("finditem").innerHTML += strfind;
 \echo }
 \echo function checkconns(){
@@ -877,6 +1011,13 @@ LEFT JOIN pg_tab_bloat b ON c.reloid = b.table_oid) AS tabs,
 \echo       param["suggest"] = "on";
 \echo     }
 \echo   },
+\echo   autovacuum_vacuum_cost_delay: function(rowref) {
+\echo     val=rowref.cells[1];
+\echo     if(val.innerText > 20 || val.innerText == 0) { val.classList.add("warn"); val.title="Better to specify this with a value between 2 and 20 milliseconds" ;
+\echo       let param = params.find(p => p.param === "autovacuum_vacuum_cost_delay");
+\echo       param["suggest"] = "2";
+\echo     }
+\echo   },
 \echo   autovacuum_max_workers : function(rowref) {
 \echo     val=rowref.cells[1];
 \echo     if(val.innerText > 3) { val.classList.add("warn"); val.title="High number of workers causes each workers to run slower because of the cost limit" ;
@@ -921,6 +1062,13 @@ LEFT JOIN pg_tab_bloat b ON c.reloid = b.table_oid) AS tabs,
 \echo     param["suggest"] = "'" + trnsTimout/60 + "s'";
 \echo     if(val.innerText == 0) { val.classList.add("warn"); val.title="It is highly recommended to set this to a value between 10 and 60 seconds to detect dead connections and prevent connection pool exhaustion" ;}
 \echo   },
+\echo   data_checksums: function(rowref){
+\echo     val=rowref.cells[1];
+\echo     if(val.innerText == "off") { val.classList.add("warn"); val.title="Data checksums are not enabled. This is highly recommended for data integrity" ;
+\echo       let param = params.find(p => p.param === "data_checksums");
+\echo       param["suggest"] = "on";
+\echo     }
+\echo   },
 \echo   data_directory: function(rowref){
 \echo     datadir=val.innerText;
 \echo   },
@@ -948,7 +1096,10 @@ LEFT JOIN pg_tab_bloat b ON c.reloid = b.table_oid) AS tabs,
 \echo   hot_standby_feedback: function(rowref){ val=rowref.cells[1]; val.classList.add("lime"); },
 \echo   idle_session_timeout:function(rowref){ 
 \echo     val=rowref.cells[1]; 
-\echo     if (val.innerText > 0) { val.classList.add("warn"); val.title="It is dangerous to use idle_session_timeout. Avoid using this" }
+\echo     if (val.innerText > 0) { val.classList.add("warn"); val.title="It is dangerous to use idle_session_timeout. Avoid using this"; 
+\echo       let param = params.find(p => p.param === "idle_session_timeout");
+\echo       param["suggest"] = "0";
+\echo     }
 \echo   },
 \echo   idle_in_transaction_session_timeout: function(rowref){ 
 \echo     val=rowref.cells[1]; 
@@ -1007,6 +1158,15 @@ LEFT JOIN pg_tab_bloat b ON c.reloid = b.table_oid) AS tabs,
 \echo       }
 \echo     } else if (val.innerText > 500) val.classList.add("warn")
 \echo       else val.classList.add("lime")
+\echo   },
+\echo   max_locks_per_transaction: function(rowref){
+\echo     val=rowref.cells[1];
+\echo     let param = params.find(p => p.param === "max_locks_per_transaction");
+\echo     if (obj.locks.max_locks_by_a_pid > 512 && val.innerText < 1024) { val.classList.add("warn"); val.title="max_locks_per_transaction is low for the current workload. Consider increasing it to at least 1024"; param["suggest"] = "1024"; }
+\echo     else if (obj.locks.max_locks_by_a_pid > 256 && val.innerText < 512) { val.classList.add("warn"); val.title="max_locks_per_transaction is low for the current workload. Consider increasing it to at least 512"; param["suggest"] = "512"; }
+\echo     else if (obj.locks.max_locks_by_a_pid > 128 && val.innerText < 256) { val.classList.add("warn"); val.title="max_locks_per_transaction is low for the current workload. Consider increasing it to at least 256"; param["suggest"] = "256"; }
+\echo     else if (obj.locks.max_locks_by_a_pid > 64 && val.innerText < 128) { val.classList.add("warn"); val.title="max_locks_per_transaction is low for the current workload. Consider increasing it to at least 128"; param["suggest"] = "128"; }
+\echo     else { val.classList.remove("warn"); val.classList.add("lime"); delete param["suggest"]; }
 \echo   },
 \echo   max_standby_archive_delay: function(rowref){
 \echo     val=rowref.cells[1];
@@ -1273,11 +1433,14 @@ LEFT JOIN pg_tab_bloat b ON c.reloid = b.table_oid) AS tabs,
 \echo   const startTime =new Date().getTime();
 \echo   tab=document.getElementById("tabInfo")
 \echo   tab.caption.innerHTML="<span>Tables</span> in '" + obj.dbts.f1 + "' DB. <a href="+ docurl +"tableinfo.html>🗎</a>"; 
-\echo   const trs=document.getElementById("tabInfo").rows
+\echo   const trs=tab.rows
 \echo   const len=trs.length;
+\echo   const days = obj.dbts.f4;
 \echo   let bloatTabTot = 0;
 \echo   let bloatTotSize = 0;
+\echo   let TotAllTabSize=0;
 \echo   let TotTabIndSize=0;
+\echo   let amid = obj.am.find(el => el.amname === "tde_heap")?.amoid ?? null;
 \echo   setheadtip(trs[0],["Table Name and its OID","","Namespace / Schema OID","Bloat in Percentage","No. Live Rows/Tuples","No. Dead Rows/Tuples","Dead/Live ratio","Table (main fork) size in bytes",
 \echo   "Total Table size (All forks + TOAST) in bytes","Total Table size + Associated Indexes size in bytes","Age of main relation","","","Number of Vacuums per day","","Size of TOAST and its index",
 \echo    "Age of TOAST","Age of Table & TOAST","Number of Blocks Read/Fetched","Cache hit while reading","Time of last usage"]);
@@ -1288,28 +1451,31 @@ LEFT JOIN pg_tab_bloat b ON c.reloid = b.table_oid) AS tabs,
 \echo     } else TotTab.title=bytesToSize(TotTabSize);
 \echo     if( TabIndSize > 2*TotTabSize && TotTabSize > 2000000 ){ TabInd.classList.add("warn"); TabInd.title="Indexes of : " + bytesToSize(TabIndSize-TotTabSize) + " is " + ((TabIndSize-TotTabSize)/TotTabSize).toFixed(2) + "x of Table " + bytesToSize(TotTabSize) + "\n Total : " + bytesToSize(TabIndSize)
 \echo     } else TabInd.title=bytesToSize(TabIndSize); 
+\echo     TotAllTabSize += Number(TotTabSize);
 \echo     if (TabIndSize > 10000000000) TabInd.classList.add("lime");
 \echo     TotTabIndSize += Number(TabIndSize);
-\echo     if (tr.cells[3].innerText >0 && TabIndSize > 0) { bloatTotSize += TabIndSize * (tr.cells[3].innerText / 100) }
-\echo     if (tr.cells[3].innerText > 20 && TabIndSize > 5242880) { tr.cells[3].classList.add("warn"); bloatTabTot++; }
-\echo     if (tr.cells[13].innerText / obj.dbts.f4 > 12){ tr.cells[13].classList.add("warn");  tr.cells[13].title="Too frequent vacuum runs : " + Math.round(tr.cells[13].innerText / obj.dbts.f4) + "/day"; }
-\echo     if (tr.cells[15].innerText > 10000) { 
-\echo       tr.cells[15].title=bytesToSize(Number(tr.cells[15].innerText)); 
-\echo       if (tr.cells[15].innerText > 10737418240) tr.cells[15].classList.add("warn")
+\echo     let o=tr.cells[1].textContent.split(",");
+\echo     if (o[12] == amid) { tr.cells[0].textContent += " 🔐" }
+\echo     if (tr.cells[3].textContent >0 && TabIndSize > 0) { bloatTotSize += TabIndSize * (tr.cells[3].textContent / 100) }
+\echo     if (tr.cells[3].textContent > 20 && TabIndSize > 5242880) { tr.cells[3].classList.add("warn"); bloatTabTot++; }
+\echo     if (tr.cells[13].textContent / days > 12){ tr.cells[13].classList.add("warn");  tr.cells[13].title="Too frequent vacuum runs : " + Math.round(tr.cells[13].textContent / days) + "/day"; }
+\echo     if (tr.cells[15].textContent > 10000) { 
+\echo       tr.cells[15].title=bytesToSize(Number(tr.cells[15].textContent)); 
+\echo       if (tr.cells[15].textContent > 10737418240) tr.cells[15].classList.add("warn")
 \echo       else tr.cells[15].classList.add("lime")
 \echo     }
 \echo     aged(tr.cells[10]);
 \echo     aged(tr.cells[16]);
 \echo     aged(tr.cells[17]);
-\echo     if (tr.cells[18].innerText / obj.dbts.f4 > 262144 ){ 
+\echo     if (tr.cells[18].textContent / days > 262144 ){ 
 \echo       tr.cells[18].classList.add("lime"); 
-\echo       tr.cells[18].title="High Utilization : " + bytesToSize(Math.round(tr.cells[18].innerText * 8192 / obj.dbts.f4)) + "/day"; 
-\echo       if(tr.cells[19].innerText < 40 ){ tr.cells[19].classList.add("warn"); tr.cells[19].title="Poor cache hit ratio, Results in high DiskReads"; }
-\echo       else if (tr.cells[19].innerText < 70) tr.cells[19].classList.add("lime");
+\echo       tr.cells[18].title="High Utilization : " + bytesToSize(Math.round(tr.cells[18].textContent * 8192 / days)) + "/day"; 
+\echo       if(tr.cells[19].textContent < 40 ){ tr.cells[19].classList.add("warn"); tr.cells[19].title="Poor cache hit ratio, Results in high DiskReads"; }
+\echo       else if (tr.cells[19].textContent < 70) tr.cells[19].classList.add("lime");
 \echo      }
 \echo   }
 \echo   var el=document.createElement("tfoot");
-\echo   el.innerHTML = "<th colspan=6> Total Bloat Estimate = "+ bytesToSize(bloatTotSize) +" </th><th></th><th colspan=3> Total Size = "+ bytesToSize(TotTabIndSize) +" </th><th colspan=11></th>";
+\echo   el.innerHTML = "<th colspan=6> Total Bloat Estimate = "+ bytesToSize(bloatTotSize) +" </th><th></th><th>Totals ➔</th><th>"+ bytesToSize(TotAllTabSize) +"</th><th>"+ bytesToSize(TotTabIndSize) +" </th><th colspan=11></th>";
 \echo   tab.appendChild(el);
 \echo const endTime = new Date().getTime();
 \echo obj.tabs.bloatTabNum = bloatTabTot;
@@ -1444,9 +1610,19 @@ LEFT JOIN pg_tab_bloat b ON c.reloid = b.table_oid) AS tabs,
 \echo       tr.title="This rule is in shadow of the previous rule(s) and will never be used"
 \echo       shadowed++;
 \echo     }
+\echo     if(tr.cells[12].innerText.trim() > 256){
+\echo       tr.cells[12].classList.add("warn");
+\echo       tr.title="This rule is applicable to more than 256 addresses, which is not recommended for security reasons"
+\echo       shadowed++;
+\echo     }
 \echo   }
 \echo   if (shadowed > 0) strfind += "<li><b>" + shadowed + " shadowed HBA rules detected</b>, which will never be used. Please review the rules for pg_hba carfully and remove the shadowed ones. Refer <a href=#tblhba>HBA rules</a> section</li>";
 \echo   if (errs > 0) strfind += "<li><b>" + errs + " erroneous HBA rules detected</b>, please review the rules for pg_hba carfully and fix the errors. Refer <a href=#tblhba>HBA rules</a> section</li>";
+\echo }
+\echo function checkshmem(){
+\echo   tab=document.getElementById("tblshmem");
+\echo   tab.caption.innerHTML="<span>Top Shared Memory</span>"
+\echo   console.log("Shared Memory Allocations : " + (tab.rows.length - 1));
 \echo }
 \echo const getCellValue = (tr, idx) => tr.children[idx].innerText || tr.children[idx].textContent;
 \echo const comparer = (idx, asc) => (a, b) => ((v1, v2) =>   v1 !== "" && v2 !== "" && !isNaN(v1) && !isNaN(v2) ? v1 - v2 : v1.toString().localeCompare(v2))(getCellValue(asc ? a : b, idx), getCellValue(asc ? b : a, idx));
@@ -1473,7 +1649,7 @@ LEFT JOIN pg_tab_bloat b ON c.reloid = b.table_oid) AS tabs,
 \echo   return "<b>" + th.cells[0].innerText + "</b>" + str + 
 \echo    "<c> Inserts per day : " + o[0] + "</c><c>Updates per day : " + o[1] + "</c><c>Deletes per day : " 
 \echo    + o[2] + "</c><c>Stats Reset : " + o[3] + "</c><c>DB oid(dbid) :" + o[4] + "</c><c>Multi Txn Id Age :" + o[5] + "</c>" 
-\echo    + "<c>Encoding : " + o[6] + "</c><c>Collation : " + o[7] + "</c>";
+\echo    + "<c>Encoding : " + o[6] + "</c><c>Collation : " + o[7] + " - " + (o[8] ? { c: "Glibc", i: "ICU Lib", b: "Built-In" }[o[8]] : "") + "</c>";
 \echo   }else{
 \echo if (td.tagName == "TH") return "";
 \echo let thIndex = td.cellIndex;
@@ -1504,15 +1680,23 @@ LEFT JOIN pg_tab_bloat b ON c.reloid = b.table_oid) AS tabs,
 \echo   str += "<c>Deletes / day : " + Math.round(o[3]/days) + "</c>";
 \echo   str += "<c>HOT.updates / day : " + Math.round(o[4]/days) + "</c>";
 \echo   str += "<c>Rel.filename : " + o[11] + "</c>";
-\echo   if (o[12] < 16384) str += "<c>Tablespace : pg_default </c>"; 
+\echo   let am = obj.am.find(el => el.amoid === o[12]);
+\echo   str += "<c>Access Method : " + (am ? am.amname : "Default (heap)") + "</c>";
+\echo   if (o[13] < 16384) str += "<c>Tablespace : pg_default </c>"; 
 \echo   else{
-\echo     let tbsp = obj.tbsp.find(el => el.tsoid === JSON.parse(o[12]).toString()); 
-\echo     str += "<c>Tablespace : " + o[12] + " (" + tbsp.tsname + " : " + tbsp.location + ")</c>"; 
+\echo     let tbsp = obj.tbsp.find(el => el.tsoid === JSON.parse(o[13]).toString()); 
+\echo     str += "<c>Tablespace : " + o[13] + " (" + tbsp.tsname + " : " + tbsp.location + ")</c>"; 
 \echo   }
-\echo   if (o[13] !== null ) str += "<c>Current Settings : " + o[13] + "</c>";
+\echo   if (typeof o[14] === "string" && o[14].length > 0 ) {
+\echo     let settings = o[14].split(";").filter(x => x.trim()).join(", <br>&nbsp;&nbsp;");
+\echo     str += "<c>Current Settings :<br>" + settings + "</c>";
+\echo   }
+\echo   if (typeof o[15] === "string" && o[15].length > 0 ) str += "<c>"+ o[15].split(";").filter(x => x.trim()).length +" Pids : " + o[15] + "</c>";
+\echo   if (o[16] && o[16].length > 0) str += "<c>Columns : " + o[16] + "</c>";
+\echo   if (o[17] && o[17].trim().length > 0) str += "<c> Tuple datasize : " + o[17] + " bytes</c>";
 \echo   if(o[2] > 0 || vac/days > 50){
 \echo     str += "<br><b><u>RECOMMENDATIONS : </u></b>"
-\echo   if (o[2] > 0) str += "<c>FILLFACTOR :" + Math.round(100 - 20*o[2]/(o[2]+o[1])+ 20*o[2]*o[4]/((o[2]+o[1])*o[2])); + "</c>"
+\echo   if (o[2] > 0) str += "<c>FILLFACTOR :" + Math.round(100 - 20*o[2]/(o[2]+o[1])+ 20*o[2]*o[4]/((o[2]+o[1])*o[2])) + "</c>"
 \echo   if (vac/days > 50) { 
 \echo     let threshold = Math.round((Math.round(o[2]/days) + Math.round(o[3]/days))/48); 
 \echo     if (threshold < 500) threshold = 500;
@@ -1525,6 +1709,95 @@ LEFT JOIN pg_tab_bloat b ON c.reloid = b.table_oid) AS tabs,
 \echo let thVal = td.innerText;
 \echo if ([7, 8, 9, 15].includes(thIndex)) return bytesToSize(thVal);
 \echo else if ([4, 10, 16, 17].includes(thIndex)) return formatNumber(thVal);
+\echo else return "";
+\echo }
+\echo }
+\echo function tabPartdtls(e) {
+\echo   const td = e.target, tr = td.closest("tr");
+\echo   if (!tr) return "";
+\echo   if (td.matches("tr td:first-child")) {
+\echo     const [poid, defPart, , pids] = tr.cells[1].innerText.split(",");
+\echo     const defRows = Number(defPart);
+\echo     return [
+\echo       poid && ("<c>Parent OID: " + poid + "</c>"),
+\echo       defPart ? ("<c>Default Partition : " + defPart + "</c>") : (Number(tr.cells[3].innerText) > 0 ? "<c class=lime>No Default Partition Found</c>" : ""),
+\echo       defRows > 1 && ("<c class=warn>" + defPart + " rows/tuples in the default partition</c>"),
+\echo       pids?.trim() && ("<c>" + pids.split(";").filter(x => x.trim()).length + " Pids : " + pids + "</c>")
+\echo     ].filter(Boolean).join("");
+\echo   }
+\echo   return td.tagName !== "TH" && [4, 5].includes(td.cellIndex) ? bytesToSize(td.innerText) + (td.title ? "<br>" + td.title : "") : "";
+\echo }
+\echo function nPartIdx(n){ return n + " partition index" + (n == 1 ? "" : "es"); }
+\echo function IndInfodtls(e){
+\echo   let td = e.target;
+\echo   let tr = td.parentNode;
+\echo   if (e.target.matches("tr td:first-child")){
+\echo   let o=tr.cells[1].innerText.split(",");
+\echo   let days=(obj.dbts.f4 < 1) ? 1 : obj.dbts.f4;
+\echo   let scans=Number(tr.cells[8].innerText);
+\echo   let size=Number(tr.cells[9].innerText);
+\echo   let fetch=Number(tr.cells[11].innerText);
+\echo   let pk=(tr.cells[7].innerText == "t"); let uk=(tr.cells[6].innerText == "t");
+\echo   let isPart=(o[4] == "I");
+\echo   let parent="";
+\echo   if (o[5]) { let pr=[...tr.closest("table").rows].find(r => r.rowIndex > 0 && r.cells[1].innerText.split(",")[0] == o[5]); parent = pr ? pr.cells[0].innerText : "OID " + o[5]; }
+\echo   let str="<c>Schema : " + tr.cells[2].innerText + "</c><c>Table : " + tr.cells[3].innerText + "</c>";
+\echo   str += "<c>Access Method : " + (tr.cells[4].innerText.trim() || "Unknown") + "</c>";
+\echo   str += "<c>Columns : " + tr.cells[5].innerText + "</c>";
+\echo   str += pk ? "<c>Constraint : Primary Key</c>" : uk ? "<c>Constraint : Unique</c>" : "<c>Constraint : None (Non-unique)</c>";
+\echo   if (isPart) str += (o[7] == 0) ? "<c>Partitioned index : the table has no partitions yet</c>" : "<c>Partitioned index : " + o[6] + " of " + o[7] + " partitions have an attached index</c>";
+\echo   if (parent) str += "<c>Partition index of : " + parent + "</c>";
+\echo   if (o[2] == "f") str += isPart ? "<c class=high>INVALID partitioned index. Some partitions have no attached index</c>" : "<c class=high>INVALID index. Not usable by the planner, but still maintained on every write</c>";
+\echo   let leaves=Number(o[8]), unusedLeaves=Number(o[9]);
+\echo   if (isPart && !(leaves > 0)) str += "<c>Size, Scans, Last Use : none. No partition index is attached yet</c>";
+\echo   else {
+\echo   str += "<c>Size : " + bytesToSize(size) + (isPart ? " (total of its " + nPartIdx(leaves) + ")" : "") + "</c>";
+\echo   if (!isPart && tr.cells[10].innerText.trim().length > 0) str += "<c>All indexes of this table : " + tr.cells[10].innerText + "% of the table size</c>";
+\echo   str += "<c>Scans : " + formatNumber(scans) + " (" + Math.round(scans/days) + " / day)" + (isPart && unusedLeaves > 0 ? (unusedLeaves == leaves ? (leaves == 1 ? ". Unused on its only partition index" : ". Unused on all of its " + nPartIdx(leaves)) : ". Unused on " + unusedLeaves + " of its " + nPartIdx(leaves)) : "") + "</c>";
+\echo   if (fetch > 0) {
+\echo     str += "<c>Blocks Fetched : " + formatNumber(fetch) + " (" + bytesToSize(fetch*8192) + ")</c>";
+\echo     if (scans > 0 && fetch/scans >= 1) str += "<c>Blocks per Scan : " + Math.round(fetch/scans) + "</c>";
+\echo   }
+\echo   str += (tr.cells[13].innerText.trim().length > 0) ? "<c>Last Use" + (isPart ? " (latest of its partition indexes)" : "") + " : " + tr.cells[13].innerText + "</c>" : "<c>Last Use : Not recorded (never scanned since stats reset, or source is PG&lt;16)</c>";
+\echo   }
+\echo   str += "<c>Rel.OID : " + o[0] + "</c>";
+\echo   if (o[1] == 1664) str += "<c>Tablespace : pg_global </c>";
+\echo   else if (o[1] < 16384) str += "<c>Tablespace : pg_default </c>";
+\echo   else{
+\echo     let tbsp = obj.tbsp.find(el => el.tsoid === JSON.parse(o[1]).toString());
+\echo     str += "<c>Tablespace : " + o[1] + (tbsp ? " (" + tbsp.tsname + " : " + tbsp.location + ")" : "") + "</c>";
+\echo   }
+\echo   if (typeof o[3] === "string" && o[3].length > 0 ) {
+\echo     let settings = o[3].split(";").filter(x => x.trim()).join(", <br>&nbsp;&nbsp;");
+\echo     str += "<c>Current Settings :<br>&nbsp;&nbsp;" + settings + "</c>";
+\echo   }
+\echo   let rec="";
+\echo   if (isPart) {
+\echo     if (o[2] != "f" && leaves > 0 && scans == 0 && !pk && !uk) {
+\echo       rec += "<c>" + (leaves == 1 ? "Unused on its only partition index" : "Unused on all of its " + nPartIdx(leaves)) + ". DROP INDEX " + tr.cells[0].innerText + " removes it from every partition and reclaims " + bytesToSize(size) +
+\echo              ". DROP INDEX CONCURRENTLY is not supported for a partitioned index, and a plain DROP INDEX takes an ACCESS EXCLUSIVE lock on the table and its partitions : plan a quiet period</c>";
+\echo       if (days < 7) rec += "<c>Caution : statistics cover only " + days + " day(s). Confirm over a longer window before dropping</c>";
+\echo     } else if (o[2] != "f" && leaves > 0 && scans == 0) rec += "<c>Unused on all partitions, but backs a " + (pk ? "PRIMARY KEY" : "UNIQUE") + " constraint. Drop the constraint, not the index, if it is really not needed</c>";
+\echo     if (o[2] == "f") rec += "<c>Do NOT drop and recreate. For each partition without an attached index, create (or find) a matching index on that partition and run<br>&nbsp;&nbsp;ALTER INDEX " + tr.cells[0].innerText + " ATTACH PARTITION &lt;partition_index&gt;;<br>The partitioned index becomes valid automatically once every partition has one attached</c>";
+\echo   } else {
+\echo   if (o[2] == "f") rec += parent ? "<c>Attached to partitioned index " + parent + ", so it cannot be dropped on its own. Rebuild it with REINDEX INDEX</c>"
+\echo                                  : "<c>DROP and recreate this index. Generally a leftover of a failed CREATE INDEX CONCURRENTLY / REINDEX CONCURRENTLY</c>";
+\echo   if (scans == 0 && !pk && !uk && parent) rec += "<c>Unused on this partition. It is attached to partitioned index " + parent + ", so it cannot be dropped on its own. Judge the partitioned index as a whole : other partitions may be using it</c>";
+\echo   else if (scans == 0 && !pk && !uk) {
+\echo     rec += "<c>Unused index. DROP INDEX CONCURRENTLY reclaims " + bytesToSize(size) + " and removes its maintenance cost from every INSERT/UPDATE/DELETE</c>";
+\echo     if (days < 7) rec += "<c>Caution : statistics cover only " + days + " day(s). Confirm over a longer window before dropping</c>";
+\echo   } else if (scans == 0) rec += "<c>Unused, but backs a " + (pk ? "PRIMARY KEY" : "UNIQUE") + " constraint. Drop the constraint, not the index, if it is really not needed</c>";
+\echo   }
+\echo   if (scans > 0 && fetch > 262144 && fetch/scans > 50) rec += "<c>Expensive index : " + Math.round(fetch/scans) + " blocks fetched per scan. Check selectivity and bloat</c>";
+\echo   if (rec.length > 0) str += "<br><b><u>RECOMMENDATIONS : </u></b>" + rec;
+\echo   return "<b>" + tr.cells[0].innerText + "</b>" + str;
+\echo }else{
+\echo if (td.tagName == "TH") return "";
+\echo let thIndex = td.cellIndex;
+\echo let thVal = td.innerText;
+\echo if (thIndex == 9) return bytesToSize(thVal);
+\echo else if ([8,11].includes(thIndex)) return formatNumber(Number(thVal)) + (td.title ? "<br>" + td.title : "");
+\echo else if ([10,12].includes(thIndex) && td.title) return td.title;
 \echo else return "";
 \echo }
 \echo }
@@ -1566,22 +1839,6 @@ LEFT JOIN pg_tab_bloat b ON c.reloid = b.table_oid) AS tabs,
 \echo   return str
 \echo } else return "No connections"
 \echo }}
-\echo /*
-\echo async function tblDBTimedtls(e){
-\echo   if (e.target.matches("tr td:first-child")){
-\echo   td = e.target;
-\echo   const htmlString = await fetchWithTimeout(docurl + "events/" + td.innerText.toUpperCase() + ".html", 5000)
-\echo     .then(res => res.text())
-\echo     .then(htmlString => {
-\echo       if (td.matches(":hover"))
-\echo         td.appendChild(genPopup( htmlString + "<h4><a href="+ docurl + "events/" + td.innerText.toUpperCase() +">🔗</a><h4>") );
-\echo     })
-\echo     .catch(error => {
-\echo       console.error("Error fetching wait events", error);
-\echo     });
-\echo     return;
-\echo   }
-\echo }*/
 \echo let hoverTimer;
 \echo async function tblDBTimedtls(e) {
 \echo   if (e.target.matches("tr td:first-child")) {
@@ -1603,17 +1860,6 @@ LEFT JOIN pg_tab_bloat b ON c.reloid = b.table_oid) AS tabs,
 \echo     td.addEventListener("mouseleave", () => clearTimeout(hoverTimer), { once: true });
 \echo   }
 \echo }
-\echo function tabPartdtls(e){
-\echo   if (e.target.matches("tr td:first-child")){
-\echo   th = e.target.parentNode;
-\echo   let o=th.cells[1].innerText.split(",");
-\echo   let str = "";
-\echo   if (o[0]) str += "<c>Default Parittion :" + o[0] + "<c>";
-\echo   else if(th.cells[3].innerText > 0) str+="<c class=lime>No Default Partition Found<c>";
-\echo   if (o[1] && o[1]>1) str += "<c class=warn>"+ o[1] + "rows/tuples in the default partition<c>"
-\echo   return str;
-\echo   }
-\echo }
 \echo function tbliostatdtls(e){
 \echo   let td = e.target;
 \echo   let columnIndex = td.cellIndex;
@@ -1631,6 +1877,13 @@ LEFT JOIN pg_tab_bloat b ON c.reloid = b.table_oid) AS tabs,
 \echo     else if ([1,3,6,8,9,10,11].includes(columnIndex) && td.innerText > 0) return formatNumber(td.innerText) + " times per day";
 \echo     else return "";
 \echo   }
+\echo }
+\echo function tblshmemdtls(e){
+\echo   let td = e.target;
+\echo   let columnIndex = td.cellIndex;
+\echo   if (td.matches("tr th")) return td.title;
+\echo   if (td.innerText > 0) return bytesToSize(td.innerText) + " allocated";
+\echo   else return "";
 \echo }
 \echo function genPopup(str){
 \echo       var el = document.createElement("div");
@@ -1650,7 +1903,7 @@ LEFT JOIN pg_tab_bloat b ON c.reloid = b.table_oid) AS tabs,
 \echo       el.innerHTML= str;
 \echo       return el;
 \echo }
-\echo document.querySelectorAll(".thidden, #tbliostat").forEach(table => {
+\echo document.querySelectorAll(".thidden, #tbliostat, #tblshmem").forEach(table => {
 \echo   table.addEventListener("mouseenter", (e) => {
 \echo     let str = ""
 \echo     const td = e.target;
@@ -1689,18 +1942,72 @@ LEFT JOIN pg_tab_bloat b ON c.reloid = b.table_oid) AS tabs,
 \echo tab.caption.innerHTML="<span>Indexes</span> in '" + obj.dbts.f1 + "' DB" 
 \echo trs=tab.rows;
 \echo for (let tr of trs) {
-\echo   if(tr.cells[5].innerText == 0) {tr.cells[5].classList.add("warn"); tr.cells[5].title="Unused Index"}
-\echo   tr.cells[6].title=bytesToSize(Number(tr.cells[6].innerText));
-\echo   if(tr.cells[6].innerText > 2000000000) tr.cells[6].classList.add("lime");
-\echo   if(tr.cells[7].innerText > 262144 && tr.cells[7].innerText/tr.cells[5].innerText > 50 ) {
-\echo     if (tr.cells[5].innerText > 0 ){
-\echo      tr.cells[7].title="Each Index scan had to fetch " + Math.round(tr.cells[7].innerText/tr.cells[5].innerText) + " pages on average. Expensive Index";
-\echo     }else tr.cells[7].title="Unused indexes. But causing fetches without any benefit"; 
-\echo     tr.cells[7].classList.add("warn");
-\echo     if (tr.cells[8].innerText < 50 ){tr.cells[8].classList.add("warn");tr.cells[8].title="Poor Cache Hit";}
-\echo     else if (tr.cells[8].innerText < 80 ) {tr.cells[8].classList.add("lime");tr.cells[8].title="Indexes with less cache hit can cause considerable I/O"; }
+\echo   if (tr.rowIndex === 0) continue;
+\echo   let hc=tr.cells[1].innerText.split(",");
+\echo   if (hc[4] == "I") {
+\echo     tr.classList.add("partidx");
+\echo     tr.cells[0].dataset.part = (hc[7] == 0) ? "partitioned : table has no partitions" : "partitioned : " + hc[6] + " of " + hc[7] + " attached";
+\echo     tr.cells[0].title = (hc[7] == 0) ? "Partitioned index. The table has no partitions yet" : "Partitioned index. Holds no data itself; the data is in the indexes of its partitions (" + hc[6] + " of " + hc[7] + " attached)";
+\echo     if (hc[2] == "f") { tr.cells[0].classList.add("high"); tr.cells[0].title = "INVALID partitioned index : only " + hc[6] + " of " + hc[7] + " partitions have an attached index.\nAttach the missing partition indexes. Do not drop it"; }
+\echo     else if (Number(hc[6]) < Number(hc[7])) tr.cells[0].title += "\nValid, but not every partition has an attached index (partitions that are foreign tables cannot have one)";
+\echo     let leaves=Number(hc[8]), unused=Number(hc[9]);
+\echo     if (leaves > 0) {
+\echo       if (unused == leaves) { tr.cells[8].classList.add("warn"); tr.cells[8].title = (leaves == 1 ? "Unused on its only partition index" : "Unused on all " + nPartIdx(leaves)); }
+\echo       else tr.cells[8].title = "Total scans of its " + nPartIdx(leaves) + (unused > 0 ? ". Unused on " + unused + " of them" : "");
+\echo     }
+\echo   } else {
+\echo     if (hc[2] == "f") { tr.cells[0].classList.add("high"); tr.cells[0].title="INVALID Index. Not usable by the planner, but still maintained on every write"; }
+\echo     if(tr.cells[8].innerText == 0) {tr.cells[8].classList.add("warn"); tr.cells[8].title="Unused Index"}
+\echo   }
+\echo   tr.cells[9].title=bytesToSize(Number(tr.cells[9].innerText));
+\echo   if (hc[4] == "I" && hc[8] > 0) tr.cells[9].title += " : total of its " + nPartIdx(Number(hc[8]));
+\echo   if(tr.cells[9].innerText > 2000000000) tr.cells[9].classList.add("lime");
+\echo   if (tr.cells[10].innerText > 100) { tr.cells[10].classList.add("warn"); tr.cells[10].title="Indexes of this table occupy more space than the table itself. Review whether every index is required"; }
+\echo   else if (tr.cells[10].innerText > 50) { tr.cells[10].classList.add("lime"); tr.cells[10].title="Indexes of this table occupy " + tr.cells[10].innerText + "% of the table size"; }
+\echo   if(tr.cells[11].innerText > 262144 && tr.cells[11].innerText/tr.cells[8].innerText > 50 ) {
+\echo     if (tr.cells[8].innerText > 0 ){
+\echo      tr.cells[11].title="Each Index scan had to fetch " + Math.round(tr.cells[11].innerText/tr.cells[8].innerText) + " pages on average. Expensive Index";
+\echo     }else tr.cells[11].title="Unused indexes. But causing fetches without any benefit"; 
+\echo     tr.cells[11].classList.add("warn");
+\echo     if (tr.cells[12].innerText < 50 ){tr.cells[12].classList.add("warn");tr.cells[12].title="Poor Cache Hit";}
+\echo     else if (tr.cells[12].innerText < 80 ) {tr.cells[12].classList.add("lime");tr.cells[12].title="Indexes with less cache hit can cause considerable I/O"; }
 \echo   }
 \echo }
+\echo rollupPartitionedIndexes(tab);
+\echo }
+\echo function rollupPartitionedIndexes(tab){
+\echo   const rows = Array.from(tab.rows).filter(tr => tr.rowIndex > 0);
+\echo   const byOid = {}, kids = {};
+\echo   rows.forEach(tr => { tr.dataset.oid = tr.cells[1].innerText.split(",")[0]; byOid[tr.dataset.oid] = tr; });
+\echo   rows.forEach(tr => { const p = tr.cells[1].innerText.split(",")[5]; if (p && byOid[p]) { tr.dataset.parent = p; (kids[p] = kids[p] || []).push(tr); } });
+\echo   const parents = Object.keys(kids);
+\echo   if (parents.length == 0) return; 
+\echo   const paint = (tr, open) => { tr.dataset.open = open ? "1" : ""; tr.cells[0].dataset.tog = (open ? "\u25BC " : "\u25B6 "); };
+\echo   const showKids = (p, visible) => kids[p].forEach(tr => { tr.style.display = visible ? "" : "none"; if (kids[tr.dataset.oid]) showKids(tr.dataset.oid, visible && tr.dataset.open == "1"); });
+\echo   const place = (p) => { let ref = byOid[p]; kids[p].forEach(tr => { ref.after(tr); ref = kids[tr.dataset.oid] ? place(tr.dataset.oid) : tr; }); return ref; };
+\echo   const depth = tr => { let d = 0; while (tr.dataset.parent) { d++; tr = byOid[tr.dataset.parent]; } return d; };
+\echo   const regroup = () => {
+\echo     Object.keys(kids).forEach(p => kids[p] = Array.from(tab.rows).filter(tr => tr.dataset.parent === p));
+\echo     parents.filter(p => !byOid[p].dataset.parent).forEach(place); 
+\echo   };
+\echo   let children = 0;
+\echo   parents.forEach(p => {
+\echo     const tr = byOid[p];
+\echo     tr.classList.add("idxparent");
+\echo     paint(tr, false);
+\echo     tr.cells[0].title += "\nClick to show / hide its " + nPartIdx(kids[p].length);
+\echo     tr.cells[0].addEventListener("click", e => {
+\echo       if (e.target !== e.currentTarget) return; 
+\echo       const open = tr.dataset.open != "1";
+\echo       paint(tr, open);
+\echo       showKids(p, open);
+\echo     });
+\echo     kids[p].forEach(c => { c.classList.add("idxchild"); c.style.display = "none"; c.cells[0].style.paddingLeft = (0.3 + 1.5 * depth(c)) + "em"; children++; });
+\echo   });
+\echo   regroup();
+\echo   const obs = new MutationObserver(() => { obs.disconnect(); regroup(); obs.takeRecords(); obs.observe(tab, {childList: true}); });
+\echo   obs.observe(tab, {childList: true});
+\echo   tab.caption.innerHTML += " &mdash; " + nPartIdx(children) + " grouped under " + parents.length + " partitioned index" + (parents.length == 1 ? "" : "es") + ". Click a \u25B6 index name to expand";
 \echo }
 \echo function checkdbtime(){
 \echo tab=document.getElementById("tblDBTime")
@@ -1714,6 +2021,14 @@ LEFT JOIN pg_tab_bloat b ON c.reloid = b.table_oid) AS tabs,
 \echo   for (let tr of trs) {
 \echo    if (tr.rowIndex === 0) continue;
 \echo    evnts=tr.cells[2];
+\echo    switch (tr.cells[0].innerText.toUpperCase()) {
+\echo     case "LOCKMANAGER":
+\echo       strfind += "<li>Lock Manager wait events are detected, which is a sign of high lock contention due locks exceeding fast-path locks. Inreasing max_locks_per_transaction in PG18+ could help</li>";
+\echo       break;
+\echo     default:
+\echo       evnts.title = "Unknown event type: " + tr.cells[0].innerText;
+\echo       break;
+\echo   } 
 \echo    const eventType = eventMaps.get(tr.cells[0].innerText.toUpperCase());
 \echo    if (eventType in counters) {
 \echo      counters[eventType] += Number(evnts.innerText);
